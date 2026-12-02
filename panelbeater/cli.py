@@ -150,6 +150,7 @@ def cmd_scan(args, cfg: Config) -> int:
             max_sheets=args.max_sheets or int(cfg.num("max_sheets", 100)),
             skip_register=args.skip_register,
             resolution=resolution,
+            user_id=cfg.get("user_id"),
         )
         if not n:
             return 1
