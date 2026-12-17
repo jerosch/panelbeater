@@ -14,9 +14,11 @@ from __future__ import annotations
 
 from typing import Callable
 
-DARK = 200          # grayscale below this counts as ink
+DARK = 170          # grayscale below this counts as ink; 200 also caught the
+                    # soft shadow along the paper edge and widened the box
 MIN_HITS = 3        # rows/cols need this many ink pixels; kills dust specks
-MARGIN_PX = 24      # kept around the content, ~5 mm at 300 dpi
+MARGIN_PX = 8       # kept around the content, ~1.7 mm at 300 dpi -- Home
+                    # crops essentially flush with the paper
 FULL_SKIP = 0.98    # crop less than this fraction of the area: leave alone
 
 
