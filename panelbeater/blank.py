@@ -40,8 +40,89 @@ from typing import Callable, Sequence
 # of 300 dpi text fills roughly 1.2% of that, so this catches a page bearing a
 # single character, while a 10x10 dust speck (0.48%) does not trip it.
 DEFAULT_THRESHOLD = 0.5
-DARK = 128  # a pixel this dark or darker is ink
+DARK = 128  # fixed ink cut, used only when a caller passes `dark` explicitly
 DPI = 300  # assumed for a page whose JPEG does not say
+
+# Ink is measured RELATIVE to the paper: a pixel counts when it is REL_DARK
+# levels darker than the side's median tone. A fixed cut at 128 failed on grey
+# thermal paper (iX1600 over Wi-Fi): the blank, crumpled back of a fuel
+# receipt (paper ~163) measured 2.6% "ink" and was kept, while the vendor
+# software dropped it. Relative to the paper the same back measures 0.12%,
+# its printed front 41%. On white paper the cut moves up to ~185, which also
+# catches faint pencil that 128 missed; show-through stays well short of 60
+# levels.
+REL_DARK = 60
+DARK_MIN, DARK_MAX = 60, 200  # clamp for very dark or very light sheets
+
+# Folds. A letter folded for its envelope scans its crease as a thin line
+# across the sheet. On the blank back of a real A4 letter that line put 1.6%
+# ink into each half-inch block it crossed, so the side was kept (the vendor
+# software drops it). Before measuring, a line is removed when it is
+#   long:  at least LINE_FILL of a one-inch window along it is ink,
+#   thin:  no stroke THICK_IN tall,
+#   alone: BAND_IN on each side, past its own soft edge (GAP_IN), is nearly
+#          empty (under QUIET).
+# The last test is what keeps text intact: text always has more strokes a few
+# lines above or below. Measured: real text fronts unchanged; 7 pt text, a
+# signature and a table grid kept; the creased back 1.57% -> 0.24%, a vertical
+# fold 3.27% -> 0.24%. A side bearing nothing but one thin rule now counts as
+# blank. About 0.5 s per A4 side at 300 dpi. Lengths are in inches and scale
+# with the page's resolution.
+LINE_IN = 1.0
+LINE_FILL = 0.2
+THICK_IN = 11 / 300
+GAP_IN = 6 / 300
+BAND_IN = 13 / 300
+EDGE_IN = 7 / 300
+QUIET = 0.03
+
+
+def _moving_mean(a, n: int, axis: int):
+    """Centred moving average along `axis`, zero-padded (via cumsum)."""
+    import numpy as np
+
+    n = max(1, n)
+    a = np.moveaxis(a.astype(np.float32), axis, -1)
+    pad = n // 2
+    p = np.pad(a, [(0, 0)] * (a.ndim - 1) + [(pad + 1, n - pad - 1)])
+    c = np.cumsum(p, axis=-1)
+    return np.moveaxis((c[..., n:] - c[..., :-n]) / n, -1, axis)
+
+
+def _shift(a, k: int, axis: int):
+    """`a` moved by k along `axis`, zero-filled."""
+    import numpy as np
+
+    out = np.zeros_like(a)
+    if k == 0:
+        return a.copy()
+    dst = [slice(None)] * a.ndim
+    src = [slice(None)] * a.ndim
+    if k > 0:
+        dst[axis], src[axis] = slice(k, None), slice(None, -k)
+    else:
+        dst[axis], src[axis] = slice(None, k), slice(-k, None)
+    out[tuple(dst)] = a[tuple(src)]
+    return out
+
+
+def strip_lines(ink, dpi: int = DPI):
+    """`ink` without lone, long, thin lines (folds, creases), both directions."""
+    px = lambda inches: max(1, int(round(inches * dpi)))  # noqa: E731
+    line_len, thick_n, band_n, edge_n = px(LINE_IN), px(THICK_IN), px(BAND_IN), px(EDGE_IN)
+    off = px(GAP_IN) + band_n // 2 + 1
+    out = ink.copy()
+    for along_ax, across_ax in ((1, 0), (0, 1)):
+        cover = _moving_mean(ink, line_len, along_ax)
+        band = _moving_mean(cover, band_n, across_ax)
+        lonely = (_shift(band, off, across_ax) < QUIET) & (_shift(band, -off, across_ax) < QUIET)
+        thick = _moving_mean(ink, thick_n, across_ax) >= 0.999
+        core = ink & (cover > LINE_FILL) & lonely & ~thick
+        # The window that found the line is only partly full at its ends and
+        # across gaps: take everything along it, then its soft edge.
+        line = ink & (_moving_mean(core, line_len, along_ax) > 0) & ~thick
+        out &= ~(_moving_mean(line, edge_n, across_ax) > 0)
+    return out
 
 
 def available() -> bool:
@@ -53,12 +134,13 @@ def available() -> bool:
     return True
 
 
-def max_block_ink(path: str, dark: int = DARK, dpi: int | None = None) -> float:
+def max_block_ink(path: str, dark: int | None = None, dpi: int | None = None) -> float:
     """Ink percentage of the densest half-inch block on the page.
 
     The block is sized from the resolution the page's JPEG carries. A block
     fixed at its 300 dpi size would judge a 600 dpi page on quarter-inch
-    blocks.
+    blocks. `dark=None` (the default) derives the ink cut from the paper tone;
+    pass a number for a fixed cut.
     """
     import numpy as np
     from PIL import Image
@@ -67,17 +149,22 @@ def max_block_ink(path: str, dark: int = DARK, dpi: int | None = None) -> float:
         if dpi is None:
             dpi = int(round(im.info.get("dpi", (DPI, DPI))[0])) or DPI
         a = np.asarray(im.convert("L"), dtype=np.uint8)
+    if dark is None:
+        paper = int(np.median(a))
+        dark = max(DARK_MIN, min(DARK_MAX, paper - REL_DARK))
+
+    ink = strip_lines(a < dark, dpi)
 
     quarter = dpi // 4 // 8 * 8  # border to ignore, as sanei_magic does
     half = quarter * 2  # block edge: half an inch
     h, w = a.shape
     yb, xb = (h - half) // half, (w - half) // half
     if yb < 1 or xb < 1:  # page smaller than one block: measure it whole
-        return 100.0 * float((a < dark).mean())
+        return 100.0 * float(ink.mean())
 
-    core = a[quarter : quarter + yb * half, quarter : quarter + xb * half]
+    core = ink[quarter : quarter + yb * half, quarter : quarter + xb * half]
     blocks = core.reshape(yb, half, xb, half)
-    return 100.0 * float((blocks < dark).mean(axis=(1, 3)).max())
+    return 100.0 * float(blocks.mean(axis=(1, 3)).max())
 
 
 def keep_pages(
