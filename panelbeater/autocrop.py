@@ -14,8 +14,10 @@ from __future__ import annotations
 
 from typing import Callable
 
-DARK = 170          # grayscale below this counts as ink; 200 also caught the
-                    # soft shadow along the paper edge and widened the box
+DARK = 150          # grayscale below this counts as ink; 200 also caught the
+                    # soft shadow along the paper edge and widened the box,
+                    # 170 still caught its dark core -- 150 crops to the print
+                    # itself the way the vendor software does
 MIN_HITS = 3        # rows/cols need this many ink pixels; kills dust specks
 MARGIN_PX = 8       # kept around the content, ~1.7 mm at 300 dpi -- Home
                     # crops essentially flush with the paper
