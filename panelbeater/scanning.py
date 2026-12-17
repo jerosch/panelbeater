@@ -360,9 +360,9 @@ def scan_to_dir(
         log("registered")
 
     # The session must name the user that owns the profile. Usually that is
-    # read back from the profiles -- but the iX1600 filters the profile list
-    # per requesting host and answers with an empty list for a host that owns
-    # none, so an explicit user_id from the config wins here.
+    # read back from the profiles -- but the iX1600 only returns the profiles
+    # of the host selected on its panel (#27), which can be none or another
+    # user's, so an explicit user_id from the config wins here.
     log(f"  session    {s.open_session(user_id)}")
 
     prof = prof_id

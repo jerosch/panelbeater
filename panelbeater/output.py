@@ -19,8 +19,11 @@ is finished.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
+import sys
+import time
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -28,8 +31,11 @@ from . import blank
 
 
 def _which(*names: str) -> str:
+    # Our own interpreter's bin dir first: tools pip-installed into the venv
+    # (ocrmypdf, img2pdf) are not on PATH when running as a service.
+    here = os.path.dirname(sys.executable)
     for n in names:
-        p = shutil.which(n)
+        p = shutil.which(n, path=here) or shutil.which(n)
         if p:
             return p
     return ""
@@ -93,7 +99,9 @@ def assemble_pdf(
     return False
 
 
-def ocr_in_place(path: Path, log: Callable[[str], None] = print) -> None:
+def ocr_in_place(
+    path: Path, log: Callable[[str], None] = print, lang: str = ""
+) -> None:
     """Add a text layer with ocrmypdf, if it is installed.
 
     Entirely optional. A failure leaves the original untouched -- OCR is a
@@ -103,17 +111,91 @@ def ocr_in_place(path: Path, log: Callable[[str], None] = print) -> None:
     if not cmd:
         return
     tmp = path.with_suffix(".ocr.pdf")
+    # No --deskew: autocrop already levels the page, and ocrmypdf's own
+    # estimate tilted a level receipt by 0.6 deg again. It also re-encodes
+    # the image, which deskewing forces even when nothing needs rotating.
+    args = [cmd, "--quiet", "--rotate-pages", "--skip-text"]
+    if lang:
+        args += ["-l", lang]
     try:
         subprocess.run(
-            [cmd, "--quiet", "--rotate-pages", "--deskew", "--skip-text",
-             str(path), str(tmp)],
+            [*args, str(path), str(tmp)],
             check=True, capture_output=True, timeout=900,
         )  # fmt: skip
         tmp.replace(path)
         log("  OCR layer added")
     except (subprocess.SubprocessError, OSError) as exc:
-        log(f"  OCR skipped: {str(exc)[:120]}")
+        detail = getattr(exc, "stderr", b"") or b""
+        if isinstance(detail, bytes):
+            detail = detail.decode("utf-8", "replace")
+        log(f"  OCR skipped: {str(exc)[:120]} {detail.strip()[-200:]}")
         tmp.unlink(missing_ok=True)
+
+
+_DIGIT_AS_LETTER = str.maketrans("50186", "SOIBG")
+
+
+def _fix_ocr_word(word: str) -> str:
+    """'5B' -> 'SB': a leading digit on an otherwise all-capitals word is
+    almost always a misread letter -- dot-matrix receipt headings make S and
+    5 near-identical. 'A5', 'B2B', prices and dates are left alone."""
+    if (len(word) >= 2 and word[0] in "50186" and word[1:].isalpha()
+            and word[1:].isupper()):
+        return word[0].translate(_DIGIT_AS_LETTER) + word[1:]
+    return word
+
+
+def title_from_text(text: str) -> str:
+    """First line that reads like a heading, made safe for a file name."""
+    for line in text.splitlines():
+        line = re.sub(r"\s+", " ", line).strip(" *-_.:|")
+        # Needs a few real letters; skips separator lines, lone numbers and
+        # OCR noise.
+        if len(re.findall(r"[A-Za-zÄÖÜäöüß]", line)) < 4:
+            continue
+        words = line.split(" ")
+        # A lone character in front of an all-caps name is OCR noise from a
+        # logo or stamp ("D AXA Versicherung AG", "4 AXA ..."); "5 Euro
+        # Gutschein" keeps its 5.
+        while (len(words) > 1 and len(words[0]) == 1 and len(words[1]) > 1
+               and words[1].isupper()):
+            words = words[1:]
+        line = " ".join(_fix_ocr_word(w) for w in words)
+        safe = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", line).strip()
+        return safe[:60].rstrip()
+    return ""
+
+
+def name_from_text(path: Path, log: Callable[[str], None] = print) -> Path:
+    """Rename to YYYY-MM-DD_<first line>.pdf.
+
+    The vendor software uses MMDDYYYY_<first line>; ISO dates sort.
+
+    Reads the text layer OCR just added. Without one -- or without
+    pdftotext -- the name stays as it is.
+    """
+    cmd = _which("pdftotext")
+    if not cmd:
+        return path
+    try:
+        text = subprocess.run(
+            [cmd, "-l", "1", "-layout", str(path), "-"],
+            check=True, capture_output=True, timeout=60,
+        ).stdout.decode("utf-8", "replace")
+    except (subprocess.SubprocessError, OSError):
+        return path
+    title = title_from_text(text)
+    if not title:
+        return path
+    base = f"{time.strftime('%Y-%m-%d')}_{title}"
+    new = path.with_name(f"{base}.pdf")
+    n = 2
+    while new.exists():
+        new = path.with_name(f"{base} ({n}).pdf")
+        n += 1
+    path.rename(new)
+    log(f"  named from text -> {new.name}")
+    return new
 
 
 def run_hook(
@@ -230,11 +312,36 @@ def finish(
     if not pages:
         return None
 
+    # Debugging aid: keep the scanner's untouched JPEGs, so post-processing
+    # can be tuned offline against real input rather than reconstructions.
+    raw_dir = cfg.get("raw_dir").strip()
+    if raw_dir:
+        try:
+            dest = Path(raw_dir).expanduser()
+            dest.mkdir(parents=True, exist_ok=True)
+            for p in pages:
+                shutil.copy2(p, dest / f"{stamp}-{Path(p).name}")
+            log(f"  raw pages kept in {dest}")
+        except OSError as exc:
+            log(f"  could not keep raw pages: {exc}")
+
+    # Crop first: the scanner frames every sheet in the full A4 window, and
+    # blank detection on the trimmed side is cheaper and more reliable.
+    if cfg.flag("autocrop"):
+        from . import autocrop
+        autocrop.crop_pages(pages, log=log, dpi=cfg.num("resolution", 300))
+
     if cfg.flag("blank_removal"):
         kept = blank.keep_pages(pages, cfg.num("blank_threshold", 0.5), log=log)
         if kept:
             log(f"  blank removal: keeping {len(kept)} of {len(pages)} side(s)")
             pages = kept
+
+    # Tone last: blank detection measures against the paper either way, and
+    # the curve should only touch what is actually filed.
+    if cfg.flag("tone"):
+        from . import tone
+        tone.tone_pages(pages, log=log)
 
     staging = cfg.staging_dir
     staging.mkdir(parents=True, exist_ok=True)
@@ -252,7 +359,9 @@ def finish(
             deliver(Path(p), cfg.output_dir, log=log)
         return None
     log(f"  assembled {len(pages)} side(s) -> {doc.name}")
-    ocr_in_place(doc, log=log)
+    ocr_in_place(doc, log=log, lang=cfg.get("ocr_lang").strip())
+    if cfg.flag("name_from_text"):
+        doc = name_from_text(doc, log=log)
 
     hook = cfg.get("hook").strip()
     if hook:

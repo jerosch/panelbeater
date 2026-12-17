@@ -54,6 +54,20 @@ DEFAULTS: dict[str, str] = {
     # Duplex scanning one-sided paper yields a blank reverse for every sheet.
     "blank_removal": "yes",
     "blank_threshold": "0.5",
+    # Trim the white border around a sheet smaller than the scan window
+    # (the vendor software crops client-side; see issue #18). Needs Pillow
+    # and numpy; skipped without them.
+    "autocrop": "no",
+    # Brighten the raw scanner output with a tone curve fitted to the vendor
+    # software's results (the scanner gets identical parameters from both;
+    # the vendor applies its curve client-side). Needs Pillow.
+    "tone": "no",
+    # Languages for OCR (tesseract codes, e.g. "deu+eng"). Empty: ocrmypdf's
+    # default, English. OCR only runs when ocrmypdf is installed.
+    "ocr_lang": "",
+    # Name the PDF YYYY-MM-DD_<first line of text>.pdf (the vendor software
+    # does MMDDYYYY_...). Needs the OCR text layer and pdftotext (poppler).
+    "name_from_text": "no",
     # Which of the scanner's profiles to scan with. Blank uses the first one.
     # `panelbeater status` lists them; the ids come from the scanner, not from here.
     "prof_id": "",
@@ -97,9 +111,10 @@ DEFAULTS: dict[str, str] = {
     "mode": "color",
     "simplex": "no",
     # The 32-hex id the panel acts as. Read from the scanner's profiles when
-    # blank, which is almost always right. The iX1600 filters the profile list
-    # per host and returns none for a host that owns no profiles, so on that
-    # model set this to the user_id of the profile you scan with.
+    # blank, which is almost always right. The iX1600 only returns the
+    # profiles of the host selected on its panel (#27), so that list can be
+    # empty or another user's; on that model set this to the user_id of the
+    # profile you scan with.
     "user_id": "",
 }
 
